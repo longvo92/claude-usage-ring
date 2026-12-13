@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "claude-usage-ring"
+version = "0.1.0"
+description = "Claude plan usage as two small rings on the Windows taskbar"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = ["PySide6-Essentials>=6.6"]
+classifiers = ["Operating System :: Microsoft :: Windows"]
+
+[project.urls]
+Repository = "https://github.com/longvo92/claude-usage-ring"
+
+[project.gui-scripts]
+claude-usage-ring = "claude_usage_ring.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 110

@@ -1,0 +1,154 @@
+"""Reads plan usage (the numbers behind /usage) with Claude Code's own sign-in.
+
+The token is read from Claude Code's credentials file, sent only to
+api.anthropic.com, and never stored or written. When it has expired, one minimal
+`claude -p` call lets the CLI refresh it.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+FETCH_EVERY_S = 300
+REFRESH_COOLDOWN_S = 1800    # at most one CLI token refresh per 30 min
+STALE_S = 900                # data older than this is drawn dimmed
+LIMITS = (("five_hour", "5h"), ("seven_day", "Week"))
+
+Row = tuple[str, float, "datetime | None"]
+
+
+class NotSignedIn(Exception):
+    """No Claude Code credentials on this computer."""
+
+
+class TokenExpired(Exception):
+    """The stored token is past its expiry time, or the server rejected it."""
+
+
+def credentials_path() -> Path:
+    base = os.environ.get("CLAUDE_CONFIG_DIR")
+    return (Path(base) if base else Path.home() / ".claude") / ".credentials.json"
+
+
+def read_token() -> str:
+    try:
+        oauth = json.loads(credentials_path().read_text(encoding="utf-8"))["claudeAiOauth"]
+        token, expires_ms = oauth["accessToken"], oauth.get("expiresAt", 0)
+    except (FileNotFoundError, KeyError) as e:
+        raise NotSignedIn from e
+    if expires_ms / 1000 < time.time() + 60:
+        raise TokenExpired
+    return token
+
+
+def fetch(token: str) -> dict:
+    request = urllib.request.Request(USAGE_URL, headers={
+        "Authorization": f"Bearer {token}",
+        "anthropic-beta": "oauth-2025-04-20",
+        "User-Agent": "claude-usage-ring",
+    })
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise TokenExpired from e
+        raise
+
+
+def parse(data: dict) -> list[Row]:
+    rows: list[Row] = []
+    for key, label in LIMITS:
+        item = data.get(key) or {}
+        percent = item.get("utilization_precise", item.get("utilization"))
+        if percent is None:
+            continue
+        reset = item.get("resets_at")
+        # Python 3.10 does not accept the "Z" suffix.
+        when = datetime.fromisoformat(reset.replace("Z", "+00:00")).astimezone() if reset else None
+        rows.append((label, float(percent), when))
+    if not rows:
+        raise ValueError("no limits in response")
+    return rows
+
+
+def describe(error: Exception) -> str:
+    if isinstance(error, NotSignedIn):
+        return "sign in to Claude Code"
+    if isinstance(error, TokenExpired):
+        return "sign-in expired"
+    if isinstance(error, urllib.error.HTTPError):
+        return f"HTTP {error.code}"
+    if isinstance(error, (urllib.error.URLError, TimeoutError)):
+        return "offline"
+    return type(error).__name__
+
+
+class UsageSource:
+    """Polls in a background thread; the UI only reads snapshot()."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._rows: list[Row] = []
+        self._fetched_at = 0.0
+        self._error = "loading…"
+        self._last_refresh = float("-inf")
+        self._wake = threading.Event()
+
+    def start(self) -> None:
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def poke(self) -> None:
+        self._wake.set()
+
+    def snapshot(self) -> tuple[list[Row], float, str]:
+        with self._lock:
+            return list(self._rows), self._fetched_at, self._error
+
+    def poll(self) -> None:
+        """One fetch. Failures keep the last numbers and set the error text."""
+        try:
+            try:
+                data = fetch(read_token())
+            except TokenExpired:
+                if not self._refresh_via_cli():
+                    raise
+                data = fetch(read_token())
+            rows = parse(data)
+        except Exception as e:  # the polling thread must survive anything
+            with self._lock:
+                self._error = describe(e)
+        else:
+            with self._lock:
+                self._rows, self._fetched_at, self._error = rows, time.time(), ""
+
+    def _loop(self) -> None:
+        while True:
+            self.poll()
+            self._wake.wait(FETCH_EVERY_S)
+            self._wake.clear()
+
+    def _refresh_via_cli(self) -> bool:
+        if time.monotonic() - self._last_refresh < REFRESH_COOLDOWN_S:
+            return False
+        self._last_refresh = time.monotonic()
+        exe = shutil.which("claude")
+        if not exe:
+            return False
+        subprocess.run(
+            [exe, "-p", "Reply with: ok", "--model", "haiku", "--no-session-persistence",
+             "--strict-mcp-config", "--setting-sources", "project", "--tools", ""],
+            cwd=tempfile.gettempdir(), capture_output=True, timeout=120,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        return True

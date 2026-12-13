@@ -1,0 +1,104 @@
+"""Windows calls: z-order, fullscreen detection, theme, autostart, single instance."""
+from __future__ import annotations
+
+import ctypes
+import ctypes.wintypes as wt
+import subprocess
+import sys
+import winreg
+from pathlib import Path
+
+THEME_KEY = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_VALUE = "ClaudeUsageRing"
+
+HWND_TOPMOST = -1
+SWP_KEEP = 0x0001 | 0x0002 | 0x0010  # NOSIZE | NOMOVE | NOACTIVATE
+MONITOR_DEFAULTTONEAREST = 2
+ERROR_ALREADY_EXISTS = 183
+
+
+class MonitorInfo(ctypes.Structure):
+    _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT), ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
+
+
+user32 = ctypes.WinDLL("user32")
+for _name in ("GetForegroundWindow", "GetShellWindow", "GetDesktopWindow"):
+    getattr(user32, _name).restype = wt.HWND
+user32.GetClassNameW.argtypes = (wt.HWND, wt.LPWSTR, ctypes.c_int)
+user32.GetWindowRect.argtypes = (wt.HWND, ctypes.POINTER(wt.RECT))
+user32.SetForegroundWindow.argtypes = (wt.HWND,)
+user32.SetWindowPos.argtypes = (wt.HWND, wt.HWND, *(ctypes.c_int,) * 4, wt.UINT)
+user32.MonitorFromWindow.argtypes = (wt.HWND, wt.DWORD)
+user32.MonitorFromWindow.restype = wt.HMONITOR
+user32.GetMonitorInfoW.argtypes = (wt.HMONITOR, ctypes.POINTER(MonitorInfo))
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32.CreateMutexW.argtypes = (wt.LPVOID, wt.BOOL, wt.LPCWSTR)
+kernel32.CreateMutexW.restype = wt.HANDLE
+
+
+def claim_single_instance() -> bool:
+    """False when another copy already runs. The handle lives as long as the process."""
+    claim_single_instance.handle = kernel32.CreateMutexW(None, False, "Local\\ClaudeUsageRing")
+    return ctypes.get_last_error() != ERROR_ALREADY_EXISTS
+
+
+def keep_on_top(hwnd: int) -> None:
+    user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_KEEP)
+
+
+def focus(hwnd: int) -> None:
+    user32.SetForegroundWindow(hwnd)
+
+
+def fullscreen_app_over(hwnd: int) -> bool:
+    """True when the foreground window covers the whole monitor that hwnd is on."""
+    front = user32.GetForegroundWindow()
+    if not front or front in (user32.GetShellWindow(), user32.GetDesktopWindow()):
+        return False
+    name = ctypes.create_unicode_buffer(64)
+    user32.GetClassNameW(front, name, 64)
+    if name.value in ("WorkerW", "Progman", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+        return False
+    info = MonitorInfo(cbSize=ctypes.sizeof(MonitorInfo))
+    rect = wt.RECT()
+    if not (user32.GetMonitorInfoW(user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), ctypes.byref(info))
+            and user32.GetWindowRect(front, ctypes.byref(rect))):
+        return False
+    screen = info.rcMonitor
+    return (rect.left <= screen.left and rect.top <= screen.top
+            and rect.right >= screen.right and rect.bottom >= screen.bottom)
+
+
+def light_taskbar() -> bool:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, THEME_KEY) as key:
+            return bool(winreg.QueryValueEx(key, "SystemUsesLightTheme")[0])
+    except OSError:
+        return False
+
+
+def autostart_command() -> str:
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    exe = pythonw if pythonw.exists() else Path(sys.executable)
+    return subprocess.list2cmdline([str(exe), "-m", "claude_usage_ring"])
+
+
+def autostart_enabled() -> bool:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            winreg.QueryValueEx(key, RUN_VALUE)
+            return True
+    except FileNotFoundError:
+        return False
+
+
+def set_autostart(enabled: bool) -> None:
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+        if enabled:
+            winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ, autostart_command())
+        else:
+            try:
+                winreg.DeleteValue(key, RUN_VALUE)
+            except FileNotFoundError:
+                pass
