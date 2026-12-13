@@ -14,11 +14,11 @@ Claude plans have a 5-hour limit and a weekly limit. To see how much is left you
 - Ring colour: green, yellow from 60%, red from 85%. Grey means the numbers are old or could not be updated; hover to see why.
 - Transparent or black background.
 - Docked on the taskbar, or dragged anywhere on any screen.
-- Hides while a fullscreen app is open.
+- Hides while you use a fullscreen app.
 
 ## Install
 
-You need Windows 10 or 11, [Python](https://www.python.org/downloads/) 3.10 or newer, and [Claude Code](https://code.claude.com/docs/en/setup) signed in with a Claude plan (not an API key).
+You need Windows 11 (Windows 10 is not tested), [Python](https://www.python.org/downloads/) 3.10 or newer, and [Claude Code](https://code.claude.com/docs/en/setup) signed in with a Claude plan (not an API key).
 
 In PowerShell:
 
@@ -27,7 +27,7 @@ py -m pip install https://github.com/longvo92/claude-usage-ring/archive/refs/hea
 pyw -m claude_usage_ring
 ```
 
-The widget appears at the left end of the taskbar. It runs in the background with no console window, so you can close PowerShell.
+The widget appears at the left end of the bottom taskbar. If that spot is already used, for example by the Widgets button or left-aligned icons, [drag it](#options) to a free one. It runs in the background with no console window, so you can close PowerShell.
 
 ## Run at startup
 
@@ -49,7 +49,7 @@ Right-click the widget:
 ## Privacy and limits
 
 - The widget reads the sign-in token Claude Code keeps on your computer and sends it only to `api.anthropic.com`. It does not store, log or share it.
-- When that token has expired, it runs one very short `claude -p` request (at most every 30 minutes) so Claude Code renews it. This uses a tiny part of your plan.
+- When that token has expired, it runs one very short `claude -p` request so Claude Code renews it. That request counts against your plan and may start a new 5-hour window. It only runs while you are using the computer, or when you choose **Refresh now**.
 - The usage address it calls is not publicly documented, so it may stop working at any time. Anthropic's [terms on credential use](https://code.claude.com/docs/en/legal-and-compliance) do not say whether a tool like this is allowed. Decide for yourself whether to use it.
 
 This is an unofficial project, not made or endorsed by Anthropic.

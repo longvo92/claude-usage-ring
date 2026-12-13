@@ -335,9 +335,17 @@ class UsageRing(QWidget):
         QMessageBox.warning(None, "Claude Usage Ring", f"{what}:\n{error}")
 
 
+def distance(area: QRect, point: QPoint) -> int:
+    dx = max(area.left() - point.x(), 0, point.x() - area.right())
+    dy = max(area.top() - point.y(), 0, point.y() - area.bottom())
+    return dx + dy
+
+
 def on_screen(rect: QRect) -> QRect:
-    """rect moved fully onto its screen, or onto the primary one if its screen is gone."""
-    area = (QApplication.screenAt(rect.center()) or QApplication.primaryScreen()).geometry()
+    """rect moved fully onto the nearest screen. Screens with different scaling have gaps
+    between them in logical pixels, so the centre may lie on none."""
+    area = min((screen.geometry() for screen in QApplication.screens()),
+               key=lambda geometry: distance(geometry, rect.center()))
     x = max(area.left(), min(rect.x(), area.right() + 1 - rect.width()))
     y = max(area.top(), min(rect.y(), area.bottom() + 1 - rect.height()))
     return QRect(x, y, rect.width(), rect.height())

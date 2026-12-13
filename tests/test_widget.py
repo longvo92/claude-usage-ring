@@ -7,13 +7,13 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
 from PySide6.QtGui import QImage, QMouseEvent, QRegion
 from PySide6.QtWidgets import QApplication, QWidget
 
 from claude_usage_ring import win
 from claude_usage_ring.settings import Settings
-from claude_usage_ring.widget import UsageRing
+from claude_usage_ring.widget import UsageRing, on_screen
 
 app = QApplication.instance() or QApplication([])
 
@@ -82,6 +82,12 @@ class WidgetTests(unittest.TestCase):
     def test_position_on_a_missing_screen_is_brought_back(self):
         widget = self.widget(Settings(x=90000, y=-90000))
         self.assertTrue(app.primaryScreen().geometry().contains(widget.geometry()))
+
+    def test_gap_between_scaled_screens_keeps_the_nearest(self):
+        screens = [mock.Mock(geometry=lambda: QRect(0, 0, 1707, 1067)),
+                   mock.Mock(geometry=lambda: QRect(2560, 0, 1920, 1080))]
+        with mock.patch.object(QApplication, "screens", return_value=screens):
+            self.assertEqual(on_screen(QRect(2411, 300, 190, 36)).x(), 2560)
 
     def test_background_choice(self):
         widget = self.widget()

@@ -18,9 +18,14 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+from . import win
+
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 FETCH_EVERY_S = 300
-REFRESH_COOLDOWN_S = 1800    # at most one CLI token refresh per 30 min
+REFRESH_COOLDOWN_S = 1800    # after a CLI token refresh that worked
+REFRESH_RETRY_S = 600        # after one that failed, e.g. while offline
+CLI_TIMEOUT_S = 120
+ACTIVE_S = 600               # no automatic CLI request when the user is away longer than this
 STALE_S = 900                # data older than this is drawn dimmed
 LIMITS = (("five_hour", "5h"), ("seven_day", "Week"))
 
@@ -33,6 +38,16 @@ class NotSignedIn(Exception):
 
 class TokenExpired(Exception):
     """The stored token is past its expiry time, or the server rejected it."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib would resend the Authorization header to wherever a redirect points."""
+
+    def redirect_request(self, *_args):
+        return None  # surfaces as HTTPError 3xx
+
+
+_opener = urllib.request.build_opener(_NoRedirect)
 
 
 def credentials_path() -> Path:
@@ -58,7 +73,7 @@ def fetch(token: str) -> dict:
         "User-Agent": "claude-usage-ring",
     })
     try:
-        with urllib.request.urlopen(request, timeout=15) as response:
+        with _opener.open(request, timeout=15) as response:
             return json.load(response)
     except urllib.error.HTTPError as e:
         if e.code == 401:
@@ -70,7 +85,9 @@ def parse(data: dict) -> list[Row]:
     rows: list[Row] = []
     for key, label in LIMITS:
         item = data.get(key) or {}
-        percent = item.get("utilization_precise", item.get("utilization"))
+        percent = item.get("utilization_precise")
+        if percent is None:
+            percent = item.get("utilization")
         if percent is None:
             continue
         reset = item.get("resets_at")
@@ -102,13 +119,15 @@ class UsageSource:
         self._rows: list[Row] = []
         self._fetched_at = 0.0
         self._error = "loading…"
-        self._last_refresh = float("-inf")
+        self._next_refresh = float("-inf")
+        self._asked = False          # the user chose "Refresh now"
         self._wake = threading.Event()
 
     def start(self) -> None:
         threading.Thread(target=self._loop, daemon=True).start()
 
     def poke(self) -> None:
+        self._asked = True
         self._wake.set()
 
     def snapshot(self) -> tuple[list[Row], float, str]:
@@ -117,11 +136,12 @@ class UsageSource:
 
     def poll(self) -> None:
         """One fetch. Failures keep the last numbers and set the error text."""
+        asked, self._asked = self._asked, False
         try:
             try:
                 data = fetch(read_token())
             except TokenExpired:
-                if not self._refresh_via_cli():
+                if not self._refresh_via_cli(asked):
                     raise
                 data = fetch(read_token())
             rows = parse(data)
@@ -138,17 +158,34 @@ class UsageSource:
             self._wake.wait(FETCH_EVERY_S)
             self._wake.clear()
 
-    def _refresh_via_cli(self) -> bool:
-        if time.monotonic() - self._last_refresh < REFRESH_COOLDOWN_S:
+    def _refresh_via_cli(self, asked: bool) -> bool:
+        """Let the CLI renew the token. Its request counts against the plan and can open a
+        new 5-hour window, so without the user asking it only runs while they are active."""
+        if not asked and (time.monotonic() < self._next_refresh or win.idle_seconds() > ACTIVE_S):
             return False
-        self._last_refresh = time.monotonic()
         exe = shutil.which("claude")
         if not exe:
             return False
-        subprocess.run(
+        ok = run_bounded(
             [exe, "-p", "Reply with: ok", "--model", "haiku", "--no-session-persistence",
-             "--strict-mcp-config", "--setting-sources", "project", "--tools", ""],
-            cwd=tempfile.gettempdir(), capture_output=True, timeout=120,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-        return True
+             "--strict-mcp-config", "--setting-sources", "project", "--tools", ""], CLI_TIMEOUT_S)
+        self._next_refresh = time.monotonic() + (REFRESH_COOLDOWN_S if ok else REFRESH_RETRY_S)
+        return ok
+
+
+def run_bounded(command: list[str], timeout: float) -> bool:
+    """Run without a console. On timeout end the whole tree: claude.cmd starts node as a child."""
+    process = subprocess.Popen(command, cwd=tempfile.gettempdir(), stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+    try:
+        return process.wait(timeout) == 0
+    except subprocess.TimeoutExpired:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
+        try:
+            process.wait(5)
+        except subprocess.TimeoutExpired:
+            pass  # nothing more to do; polling must go on
+        return False
