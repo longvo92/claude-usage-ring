@@ -24,3 +24,7 @@ where = ["src"]
 
 [tool.ruff]
 line-length = 110
+
+[tool.ruff.lint]
+# Explicit, because the default set changes between ruff versions.
+select = ["E", "F", "W", "B", "PLW1510"]

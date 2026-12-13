@@ -86,7 +86,8 @@ def fullscreen_app_over(hwnd: int) -> bool:
         return False
     info = MonitorInfo(cbSize=ctypes.sizeof(MonitorInfo))
     rect = wt.RECT()
-    if not (user32.GetMonitorInfoW(user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), ctypes.byref(info))
+    monitor = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+    if not (user32.GetMonitorInfoW(monitor, ctypes.byref(info))
             and user32.GetWindowRect(front, ctypes.byref(rect))):
         return False
     screen = info.rcMonitor
