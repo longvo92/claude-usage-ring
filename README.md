@@ -24,7 +24,7 @@ In PowerShell:
 
 ```powershell
 py -m pip install https://github.com/longvo92/claude-usage-ring/archive/refs/heads/main.zip
-pyw -m claude_usage_ring
+Start-Process pyw "-m claude_usage_ring"
 ```
 
 The widget appears at the left end of the bottom taskbar. If that spot is already used, for example by the Widgets button or left-aligned icons, [drag it](#options) to a free one. It runs in the background with no console window, so you can close PowerShell.
