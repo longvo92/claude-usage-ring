@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QWidget
 
 from . import win
 from .settings import BACKGROUNDS, BLACK, Settings
-from .usage import STALE_S
+from .usage import LOGIN_WARN_DAYS, STALE_S, open_login
 
 TICK_MS = 1000
 
@@ -21,6 +21,7 @@ HEIGHT, PAD_X, RADIUS = 36, 8, 6
 RING, STROKE = 14, 2  # same size as the usage ring in Claude Code
 TEXT_GAP, CELL_GAP = 7, 14
 VALUE_PX, NOTE_PX, LINE_H = 11, 10, 14
+DOT = 5               # "login ends soon" mark
 
 GREEN, YELLOW, RED = "#6fcf97", "#f2b94b", "#f2766b"
 
@@ -67,7 +68,10 @@ class UsageRing(QWidget):
         self.hover_anim = QVariantAnimation(self, duration=160)
         self.hover_anim.valueChanged.connect(self._on_hover_step)
 
+        self.login_process = None
+
         self.menu = QMenu()
+        self.login_action = self.menu.addAction("Sign in to Claude…", self.sign_in)
         self.menu.addAction("Refresh now", self.src.poke)
         self.menu.addSeparator()
         backgrounds = self.menu.addMenu("Background")
@@ -108,10 +112,20 @@ class UsageRing(QWidget):
     def cells(self) -> list[tuple[str, float | None, str, str]]:
         """(label, percent or None, value text, note text) for each gauge."""
         rows, _, error = self.src.snapshot()
+        if self.src.login()[0]:
+            return [("", None, "Sign in to Claude", error)]
         if not rows:
             return [("", None, "Claude usage", error)]
         return [(label, pct, f"{pct:.0f}%", " · ".join(filter(None, (label, fmt_reset(reset)))))
                 for label, pct, reset in rows]
+
+    def login_days_left(self) -> int | None:
+        """Whole days until the login ends, when that is soon enough to warn about."""
+        needed, end = self.src.login()
+        if needed or end is None:
+            return None
+        days = int((end.timestamp() - time.time()) // 86400)
+        return max(days, 0) if days < LOGIN_WARN_DAYS else None
 
     def stale(self) -> bool:
         _, fetched_at, error = self.src.snapshot()
@@ -119,12 +133,17 @@ class UsageRing(QWidget):
 
     def tooltip(self) -> str:
         rows, fetched_at, error = self.src.snapshot()
+        needed, end = self.src.login()
+        if needed:
+            return "Your Claude login has ended or is missing.\nClick to run: claude auth login"
         lines = [f"{label}: {pct:.1f}%" + (f", resets {reset:%a %H:%M}" if reset else "")
                  for label, pct, reset in rows]
         if fetched_at:
             lines.append(f"Updated {datetime.fromtimestamp(fetched_at):%H:%M}")
         if error:
             lines.append(f"Status: {error}")
+        if self.login_days_left() is not None:
+            lines.append(f"Your Claude login ends by {end:%a %d %b}. Right-click to sign in again.")
         return "\n".join(lines)
 
     def cell_width(self, value: str, note: str) -> int:
@@ -148,8 +167,9 @@ class UsageRing(QWidget):
             self.value_anim.start()
         self.light = light
         self.setToolTip(self.tooltip())
+        self.set_cursor()
         self.place(cells)
-        state = (cells, stale, light)
+        state = (cells, stale, light, self.login_days_left())
         if state != self.state:
             self.state = state
             self.update()
@@ -224,6 +244,10 @@ class UsageRing(QWidget):
             width = self.cell_width(value, note)
             self._paint_text(p, ring.right() + TEXT_GAP, x + width, ink, value, note, stale)
             x += width + CELL_GAP
+        if self.login_days_left() is not None:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(YELLOW))
+            p.drawEllipse(QRectF(self.width() - DOT - 2, 3, DOT, DOT))
 
     @staticmethod
     def _paint_ring(p: QPainter, ring: QRectF, ink: QColor, pct: float | None,
@@ -262,12 +286,12 @@ class UsageRing(QWidget):
         self._hover_to(0.0)
 
     def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.LeftButton and self.settings.draggable:
+        if event.button() == Qt.LeftButton:
             self.press_at = event.globalPosition().toPoint()
             self.grab = self.press_at - self.pos()
 
     def mouseMoveEvent(self, event) -> None:
-        if self.grab is None:
+        if self.grab is None or not self.settings.draggable:
             return
         at = event.globalPosition().toPoint()
         if not self.dragging:
@@ -286,8 +310,14 @@ class UsageRing(QWidget):
             self.settings.x, self.settings.y = spot.x(), spot.y()
             self.save_settings()
             self.tick()
+        elif self.src.login()[0] and self.rect().contains(event.position().toPoint()):
+            self.sign_in()
 
     def contextMenuEvent(self, event) -> None:
+        days = self.login_days_left()
+        self.login_action.setText("Sign in to Claude…" if days is None else
+                                  f"Sign in again (login ends in {days} d)…" if days else
+                                  "Sign in again (login ends today)…")
         self.dock_action.setEnabled(self.settings.x is not None)
         self.startup_action.setChecked(win.autostart_enabled())
         height = self.menu.sizeHint().height()
@@ -301,7 +331,22 @@ class UsageRing(QWidget):
     # --- menu actions ---------------------------------------------------------------
 
     def set_cursor(self) -> None:
-        self.setCursor(Qt.SizeAllCursor if self.settings.draggable else Qt.ArrowCursor)
+        shape = (Qt.PointingHandCursor if self.src.login()[0] else
+                 Qt.SizeAllCursor if self.settings.draggable else Qt.ArrowCursor)
+        if self.cursor().shape() != shape:
+            self.setCursor(shape)
+
+    def sign_in(self) -> None:
+        if self.login_process is not None and self.login_process.poll() is None:
+            return  # its console window is still open
+        try:
+            self.login_process = open_login()
+        except OSError as e:
+            self.warn("Could not start the login", e)
+            return
+        if self.login_process is None:
+            self.warn("Could not start the login",
+                      "The claude command was not found. Install Claude Code, or sign in from a terminal.")
 
     def set_draggable(self, enabled: bool) -> None:
         self.settings.draggable = enabled
@@ -331,7 +376,7 @@ class UsageRing(QWidget):
             self.warn("Could not save the settings", e)
 
     @staticmethod
-    def warn(what: str, error: OSError) -> None:
+    def warn(what: str, error: OSError | str) -> None:
         QMessageBox.warning(None, "Claude Usage Ring", f"{what}:\n{error}")
 
 

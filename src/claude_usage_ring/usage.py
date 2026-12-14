@@ -2,7 +2,8 @@
 
 The token is read from Claude Code's credentials file, sent only to
 api.anthropic.com, and never stored or written. When it has expired, one minimal
-`claude -p` call lets the CLI refresh it.
+`claude -p` call lets the CLI refresh it. When the login itself has ended, only
+`claude auth login` helps; open_login() runs it in a console window.
 """
 from __future__ import annotations
 
@@ -27,6 +28,8 @@ REFRESH_RETRY_S = 600        # after one that failed, e.g. while offline
 CLI_TIMEOUT_S = 120
 ACTIVE_S = 600               # no automatic CLI request when the user is away longer than this
 STALE_S = 900                # data older than this is drawn dimmed
+LOGIN_CHECK_S = 5            # while signed out: look for a new login (reads a local file only)
+LOGIN_WARN_DAYS = 7          # warn this long before the login ends
 LIMITS = (("five_hour", "5h"), ("seven_day", "Week"))
 
 Row = tuple[str, float, "datetime | None"]
@@ -34,6 +37,10 @@ Row = tuple[str, float, "datetime | None"]
 
 class NotSignedIn(Exception):
     """No Claude Code credentials on this computer."""
+
+
+class LoginEnded(Exception):
+    """The login reached its time limit; the CLI cannot renew it any more."""
 
 
 class TokenExpired(Exception):
@@ -55,13 +62,30 @@ def credentials_path() -> Path:
     return (Path(base) if base else Path.home() / ".claude") / ".credentials.json"
 
 
-def read_token() -> str:
+def read_oauth() -> dict:
     try:
-        oauth = json.loads(credentials_path().read_text(encoding="utf-8"))["claudeAiOauth"]
-        token, expires_ms = oauth["accessToken"], oauth.get("expiresAt", 0)
-    except (FileNotFoundError, KeyError) as e:
-        raise NotSignedIn from e
-    if expires_ms / 1000 < time.time() + 60:
+        oauth = json.loads(credentials_path().read_text(encoding="utf-8")).get("claudeAiOauth")
+    except FileNotFoundError:
+        oauth = None
+    if not oauth:
+        raise NotSignedIn
+    return oauth
+
+
+def login_end(oauth: dict) -> datetime | None:
+    """When the login ends. Using Claude Code does not extend it."""
+    ms = oauth.get("refreshTokenExpiresAt")
+    return datetime.fromtimestamp(ms / 1000).astimezone() if ms else None
+
+
+def usable_token(oauth: dict) -> str:
+    token = oauth.get("accessToken")
+    if not token:
+        raise LoginEnded  # the CLI blanks the tokens when a login ends
+    if (oauth.get("expiresAt") or 0) / 1000 < time.time() + 60:
+        end = login_end(oauth)
+        if end and end.timestamp() <= time.time():
+            raise LoginEnded
         raise TokenExpired
     return token
 
@@ -102,6 +126,8 @@ def parse(data: dict) -> list[Row]:
 def describe(error: Exception) -> str:
     if isinstance(error, NotSignedIn):
         return "sign in to Claude Code"
+    if isinstance(error, LoginEnded):
+        return "login ended"
     if isinstance(error, TokenExpired):
         return "sign-in expired"
     if isinstance(error, urllib.error.HTTPError):
@@ -119,6 +145,8 @@ class UsageSource:
         self._rows: list[Row] = []
         self._fetched_at = 0.0
         self._error = "loading…"
+        self._login_needed = False
+        self._login_end: datetime | None = None
         self._next_refresh = float("-inf")
         self._asked = False          # the user chose "Refresh now"
         self._wake = threading.Event()
@@ -134,28 +162,43 @@ class UsageSource:
         with self._lock:
             return list(self._rows), self._fetched_at, self._error
 
+    def login(self) -> tuple[bool, datetime | None]:
+        """(the user must sign in now, when the current login ends if known)"""
+        with self._lock:
+            return self._login_needed, self._login_end
+
+    def _read_token(self) -> str:
+        oauth = read_oauth()
+        with self._lock:
+            self._login_end = login_end(oauth)
+        return usable_token(oauth)
+
     def poll(self) -> None:
         """One fetch. Failures keep the last numbers and set the error text."""
         asked, self._asked = self._asked, False
         try:
             try:
-                data = fetch(read_token())
+                data = fetch(self._read_token())
             except TokenExpired:
-                if not self._refresh_via_cli(asked):
+                refreshed = self._refresh_via_cli(asked)
+                token = self._read_token()  # the CLI may have found that the login has ended
+                if not refreshed:
                     raise
-                data = fetch(read_token())
+                data = fetch(token)
             rows = parse(data)
         except Exception as e:  # the polling thread must survive anything
             with self._lock:
                 self._error = describe(e)
+                self._login_needed = isinstance(e, (NotSignedIn, LoginEnded))
         else:
             with self._lock:
+                self._login_needed = False
                 self._rows, self._fetched_at, self._error = rows, time.time(), ""
 
     def _loop(self) -> None:
         while True:
             self.poll()
-            self._wake.wait(FETCH_EVERY_S)
+            self._wake.wait(LOGIN_CHECK_S if self._login_needed else FETCH_EVERY_S)
             self._wake.clear()
 
     def _refresh_via_cli(self, asked: bool) -> bool:
@@ -171,6 +214,17 @@ class UsageSource:
              "--strict-mcp-config", "--setting-sources", "project", "--tools", ""], CLI_TIMEOUT_S)
         self._next_refresh = time.monotonic() + (REFRESH_COOLDOWN_S if ok else REFRESH_RETRY_S)
         return ok
+
+
+def open_login() -> subprocess.Popen | None:
+    """Run `claude auth login` in its own console window; None when the CLI is not found.
+
+    The window closes after a successful login and stays open to show an error."""
+    exe = shutil.which("claude")
+    if not exe:
+        return None
+    return subprocess.Popen(f'cmd.exe /d /s /c "call "{exe}" auth login || pause"', cwd=Path.home(),
+                            creationflags=subprocess.CREATE_NEW_CONSOLE)
 
 
 def run_bounded(command: list[str], timeout: float) -> bool:

@@ -11,6 +11,7 @@ from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
 from PySide6.QtGui import QImage, QMouseEvent, QRegion
 from PySide6.QtWidgets import QApplication, QWidget
 
+from claude_usage_ring import widget as widget_module
 from claude_usage_ring import win
 from claude_usage_ring.settings import Settings
 from claude_usage_ring.widget import UsageRing, on_screen
@@ -23,6 +24,10 @@ class FakeSource:
         now = datetime.now().astimezone()
         self.value = ([("5h", 14.0, now + timedelta(hours=4)), ("Week", 83.0, now + timedelta(days=2))],
                       time.time(), "")
+        self.login_state = (False, None)
+
+    def login(self):
+        return self.login_state
 
     def snapshot(self):
         return self.value
@@ -96,6 +101,27 @@ class WidgetTests(unittest.TestCase):
         black.trigger()
         self.assertEqual(self.corner(widget).getRgb(), (0, 0, 0, 255))
         self.assertEqual(Settings.load().background, "black")
+
+    def test_click_signs_in_only_when_login_is_needed(self):
+        widget = self.widget()
+        with mock.patch.object(widget_module, "open_login") as open_login:
+            self.drag(widget, QPoint(0, 0))
+            open_login.assert_not_called()
+            widget.src.login_state = (True, None)
+            widget.tick()
+            self.assertEqual(widget.cells()[0][2], "Sign in to Claude")
+            open_login.return_value.poll.return_value = None
+            self.drag(widget, QPoint(0, 0))
+            self.drag(widget, QPoint(0, 0))  # still running: no second window
+            open_login.assert_called_once()
+
+    def test_warning_before_login_ends(self):
+        widget = self.widget()
+        now = datetime.now().astimezone()
+        for days, expected in ((20, None), (7.5, None), (6.5, 6), (0.5, 0), (-1, 0)):
+            widget.src.login_state = (False, now + timedelta(days=days))
+            self.assertEqual(widget.login_days_left(), expected, days)
+        self.assertIn("login ends by", widget.tooltip())
 
     def test_error_without_data_is_shown(self):
         widget = self.widget()

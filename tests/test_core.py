@@ -1,6 +1,7 @@
 import http.server
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -28,8 +29,9 @@ class UsageTests(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def sign_in(self, expires_in):
-        oauth = {"accessToken": "t", "expiresAt": (time.time() + expires_in) * 1000}
+    def sign_in(self, expires_in, login_ends_in=86400, **changes):
+        oauth = {"accessToken": "t", "expiresAt": (time.time() + expires_in) * 1000,
+                 "refreshTokenExpiresAt": (time.time() + login_ends_in) * 1000, **changes}
         (self.dir / ".credentials.json").write_text(json.dumps({"claudeAiOauth": oauth}))
 
     def test_parse(self):
@@ -76,13 +78,62 @@ class UsageTests(unittest.TestCase):
         self.assertTrue(usage.run_bounded([sys.executable, "-c", "pass"], 20))
 
     def test_token_states(self):
+        def read():
+            return usage.usable_token(usage.read_oauth())
+
         with self.assertRaises(usage.NotSignedIn):
-            usage.read_token()
+            read()
         self.sign_in(-10)
         with self.assertRaises(usage.TokenExpired):
-            usage.read_token()
+            read()
+        self.sign_in(-10, login_ends_in=-10)
+        with self.assertRaises(usage.LoginEnded):
+            read()
+        # What the CLI leaves behind when a login reaches its time limit.
+        self.sign_in(0, accessToken="", refreshToken="", expiresAt=0, loginEnded="time_limit")
+        with self.assertRaises(usage.LoginEnded):
+            read()
+        self.sign_in(3600, refreshTokenExpiresAt=None)
+        self.assertEqual(read(), "t")
+
+    def test_ended_login_never_calls_cli_and_recovers_after_login(self):
+        self.sign_in(0, accessToken="", expiresAt=0, loginEnded="time_limit")
+        source = usage.UsageSource()
+        source.poke()
+        self.assertEqual(self.refreshes(source, polls=2), 0)
+        self.assertTrue(source.login()[0])
         self.sign_in(3600)
-        self.assertEqual(usage.read_token(), "t")
+        with mock.patch.object(usage, "fetch", return_value=SAMPLE):
+            source.poll()
+        needed, end = source.login()
+        self.assertFalse(needed)
+        self.assertAlmostEqual(end.timestamp(), time.time() + 86400, delta=5)
+
+    def test_login_found_ended_by_the_cli_is_reported_at_once(self):
+        self.sign_in(-10)
+        source = usage.UsageSource()
+
+        def cli(*_args):
+            self.sign_in(0, accessToken="", expiresAt=0, loginEnded="time_limit")
+            return False
+
+        with mock.patch.object(usage.shutil, "which", return_value="claude"), \
+                mock.patch.object(usage.win, "idle_seconds", return_value=0), \
+                mock.patch.object(usage, "run_bounded", side_effect=cli):
+            source.poll()
+        self.assertEqual((source.login()[0], source.snapshot()[2]), (True, "login ended"))
+
+    def test_open_login_runs_the_cli_from_a_path_with_spaces(self):
+        folder = self.dir / "with space & more"
+        folder.mkdir()
+        script = folder / "claude.cmd"
+        script.write_text('@echo %1 %2> "%~dp0args.txt"\n@exit /b 0\n')
+        with mock.patch.object(usage.shutil, "which", return_value=str(script)), \
+                mock.patch.object(usage.subprocess, "CREATE_NEW_CONSOLE", subprocess.CREATE_NO_WINDOW):
+            self.assertEqual(usage.open_login().wait(20), 0)
+        self.assertEqual((folder / "args.txt").read_text().strip(), "auth login")
+        with mock.patch.object(usage.shutil, "which", return_value=None):
+            self.assertIsNone(usage.open_login())
 
     def test_failure_keeps_last_numbers_and_reports(self):
         self.sign_in(3600)
