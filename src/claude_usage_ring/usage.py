@@ -39,6 +39,10 @@ class NotSignedIn(Exception):
     """No Claude Code credentials on this computer."""
 
 
+class CredentialsUnreadable(Exception):
+    """The file could not be read or parsed, e.g. while the CLI is writing it."""
+
+
 class LoginEnded(Exception):
     """The login reached its time limit; the CLI cannot renew it any more."""
 
@@ -67,6 +71,8 @@ def read_oauth() -> dict:
         oauth = json.loads(credentials_path().read_text(encoding="utf-8")).get("claudeAiOauth")
     except FileNotFoundError:
         oauth = None
+    except (OSError, ValueError) as e:
+        raise CredentialsUnreadable from e
     if not oauth:
         raise NotSignedIn
     return oauth
@@ -126,6 +132,8 @@ def parse(data: dict) -> list[Row]:
 def describe(error: Exception) -> str:
     if isinstance(error, NotSignedIn):
         return "sign in to Claude Code"
+    if isinstance(error, CredentialsUnreadable):
+        return "cannot read the login"
     if isinstance(error, LoginEnded):
         return "login ended"
     if isinstance(error, TokenExpired):
@@ -158,6 +166,10 @@ class UsageSource:
         self._asked = True
         self._wake.set()
 
+    def recheck(self) -> None:
+        """Poll now, e.g. after a login window closed; unlike poke(), not a reason to run the CLI."""
+        self._wake.set()
+
     def snapshot(self) -> tuple[list[Row], float, str]:
         with self._lock:
             return list(self._rows), self._fetched_at, self._error
@@ -176,20 +188,24 @@ class UsageSource:
     def poll(self) -> None:
         """One fetch. Failures keep the last numbers and set the error text."""
         asked, self._asked = self._asked, False
+        token = None
         try:
             try:
-                data = fetch(self._read_token())
+                token = self._read_token()
+                data = fetch(token)
             except TokenExpired:
                 refreshed = self._refresh_via_cli(asked)
-                token = self._read_token()  # the CLI may have found that the login has ended
-                if not refreshed:
+                failed, token = token, self._read_token()  # raises if the CLI found the login ended
+                # The CLI may renew the token and still fail, e.g. when the plan limit is reached.
+                if not refreshed and token == failed:
                     raise
                 data = fetch(token)
             rows = parse(data)
         except Exception as e:  # the polling thread must survive anything
             with self._lock:
                 self._error = describe(e)
-                self._login_needed = isinstance(e, (NotSignedIn, LoginEnded))
+                if not isinstance(e, CredentialsUnreadable):  # says nothing about the login
+                    self._login_needed = isinstance(e, (NotSignedIn, LoginEnded))
         else:
             with self._lock:
                 self._login_needed = False

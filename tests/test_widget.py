@@ -25,6 +25,7 @@ class FakeSource:
         self.value = ([("5h", 14.0, now + timedelta(hours=4)), ("Week", 83.0, now + timedelta(days=2))],
                       time.time(), "")
         self.login_state = (False, None)
+        self.recheck = mock.Mock()
 
     def login(self):
         return self.login_state
@@ -114,6 +115,12 @@ class WidgetTests(unittest.TestCase):
             self.drag(widget, QPoint(0, 0))
             self.drag(widget, QPoint(0, 0))  # still running: no second window
             open_login.assert_called_once()
+            widget.tick()
+            widget.src.recheck.assert_not_called()
+            open_login.return_value.poll.return_value = 0
+            widget.tick()
+            widget.tick()
+            widget.src.recheck.assert_called_once()
 
     def test_warning_before_login_ends(self):
         widget = self.widget()

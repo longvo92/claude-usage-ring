@@ -128,6 +128,8 @@ class UsageRing(QWidget):
         return max(days, 0) if days < LOGIN_WARN_DAYS else None
 
     def stale(self) -> bool:
+        if self.src.login()[0]:
+            return False  # "Sign in" is a button, not old data
         _, fetched_at, error = self.src.snapshot()
         return bool(error) or time.time() - fetched_at > STALE_S
 
@@ -154,6 +156,9 @@ class UsageRing(QWidget):
     def tick(self) -> None:
         if self.menu.isVisible():
             return  # re-raising the strip now would cover the menu
+        if self.login_process is not None and self.login_process.poll() is not None:
+            self.login_process = None
+            self.src.recheck()
         if win.fullscreen_app_over(int(self.winId())):
             self.grab, self.dragging = None, False  # a hidden window gets no release event
             self.hide()

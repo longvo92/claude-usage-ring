@@ -123,6 +123,30 @@ class UsageTests(unittest.TestCase):
             source.poll()
         self.assertEqual((source.login()[0], source.snapshot()[2]), (True, "login ended"))
 
+    def test_token_renewed_by_a_failing_cli_call_is_used(self):
+        self.sign_in(-10)
+        source = usage.UsageSource()
+
+        def cli(*_args):
+            self.sign_in(3600, accessToken="new")
+            return False
+
+        with mock.patch.object(usage.shutil, "which", return_value="claude"), \
+                mock.patch.object(usage.win, "idle_seconds", return_value=0), \
+                mock.patch.object(usage, "run_bounded", side_effect=cli), \
+                mock.patch.object(usage, "fetch", return_value=SAMPLE) as fetch:
+            source.poll()
+        fetch.assert_called_once_with("new")
+        self.assertEqual(source.snapshot()[2], "")
+
+    def test_half_written_file_does_not_hide_the_sign_in_button(self):
+        source = usage.UsageSource()
+        source.poll()
+        self.assertTrue(source.login()[0])
+        (self.dir / ".credentials.json").write_text('{"claudeAi')
+        source.poll()
+        self.assertTrue(source.login()[0])
+
     def test_open_login_runs_the_cli_from_a_path_with_spaces(self):
         folder = self.dir / "with space & more"
         folder.mkdir()
