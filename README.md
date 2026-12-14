@@ -14,6 +14,7 @@ Claude plans have a 5-hour limit and a weekly limit. To see how much is left you
 - Ring colour: green, yellow from 60%, red from 85%. Grey means the numbers are old or could not be updated; hover to see why.
 - Transparent or black background.
 - Docked on the taskbar, or dragged anywhere on any screen.
+- Tells you when your Claude login is about to end (yellow dot) or has ended, and signs you in again with one click.
 - Hides while you use a fullscreen app.
 
 ## Install
@@ -39,12 +40,21 @@ Right-click the widget:
 
 | Menu | What it does |
 |---|---|
+| Sign in to Claude… | Opens a small window that runs `claude auth login`; finish in your browser. The widget updates by itself afterwards |
 | Refresh now | Updates the numbers now instead of waiting (every 5 minutes) |
 | Background | **Transparent** or **Black**. Black is easier to read over a light window |
 | Allow dragging | Tick it, then drag the widget anywhere. Untick it to lock the position |
 | Back to taskbar | Returns the widget to its place on the taskbar |
 | Start with Windows | Runs it in the background at sign-in |
 | Exit | Closes the widget |
+
+## When your login ends
+
+A Claude Code login lasts a limited time, and using it does not extend it. From 7 days before the end, a yellow dot appears on the widget. Once the login has ended, the widget shows **Sign in to Claude**: click it, then finish in your browser.
+
+## Update
+
+Choose **Exit** in the widget's menu, then repeat the two commands under [Install](#install).
 
 ## Privacy and limits
 
