@@ -11,7 +11,7 @@ Claude and Codex plans have a 5-hour limit and a weekly limit. To see how much i
 ## What you get
 
 - **5h** and **Week** for Claude, and the same two for Codex: percent used, and when each limit resets.
-- Show Claude, Codex or both. A ring group you turn off, or Codex when it is not installed, is hidden.
+- Show Claude, Codex or both, each as used or left, with the limits you want. A ring group you turn off, or Codex when it is not installed, is hidden.
 - Ring colour: green, yellow from 60%, red from 85%. Grey means the numbers are old or could not be updated; hover to see why.
 - Transparent or black background.
 - Docked on the taskbar, or dragged anywhere on any screen.
@@ -43,7 +43,7 @@ Right-click the widget:
 |---|---|
 | Sign in to Claude… | Opens a small window that runs `claude auth login`; finish in your browser. The widget updates by itself afterwards |
 | Refresh now | Updates the numbers now instead of waiting (every 5 minutes) |
-| Show | Tick **Claude** and/or **Codex**. At least one stays on; Codex is greyed out when it is not installed |
+| Claude / Codex | One submenu each. **Show** hides or shows that ring group (at least one stays on; Codex is greyed out when it is not installed). **Used** or **Left** picks whether its rings show how much you have used or how much is left; the colour always follows what is used. Tick or untick **5h** and **Week** to choose its limits |
 | Background | **Transparent** or **Black**. Black is easier to read over a light window |
 | Allow dragging | Tick it, then drag the widget anywhere. Untick it to lock the position |
 | Back to taskbar | Returns the widget to its place on the taskbar |

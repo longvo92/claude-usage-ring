@@ -306,7 +306,8 @@ class SettingsTests(unittest.TestCase):
     def test_round_trip(self):
         self.assertEqual(Settings.load(), Settings())
         wanted = Settings(background="black", draggable=True, show_claude=False, show_codex=False,
-                          x=-300, y=40)
+                          claude_view="left", codex_view="left", claude_windows=["Week"],
+                          codex_windows=["5h"], x=-300, y=40)
         wanted.save()
         self.assertEqual(Settings.load(), wanted)
 
@@ -315,6 +316,18 @@ class SettingsTests(unittest.TestCase):
         for text in ("", "[]", '{"x": "1", "y": 2, "background": ["red"], "draggable": "yes"}'):
             settings_path().write_text(text)
             self.assertEqual(Settings.load(), Settings(), text)
+
+
+    def test_bad_view_and_window_choices_fall_back(self):
+        for text, view, windows in (
+                ('{"claude_view": "up", "claude_windows": []}', "used", ["5h", "Week"]),
+                ('{"claude_view": 1, "claude_windows": "5h"}', "used", ["5h", "Week"]),
+                ('{"claude_view": "left", "claude_windows": ["Week", "Day", 3]}', "left", ["Week"]),
+                ('{"claude_windows": ["Week", "5h"]}', "used", ["5h", "Week"])):
+            settings_path().parent.mkdir(parents=True, exist_ok=True)
+            settings_path().write_text(text)
+            loaded = Settings.load()
+            self.assertEqual((loaded.claude_view, loaded.claude_windows), (view, windows), text)
 
 
 class FullscreenTests(unittest.TestCase):
