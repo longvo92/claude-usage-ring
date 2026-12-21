@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "claude-usage-ring"
 version = "0.2.0"
-description = "Claude plan usage as two small rings on the Windows taskbar"
+description = "Claude and Codex plan usage as small rings on the Windows taskbar"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
