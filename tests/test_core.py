@@ -9,11 +9,11 @@ import time
 import unittest
 import urllib.error
 import winreg
-from datetime import timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from claude_usage_ring import usage, win
+from claude_usage_ring import codex, usage, win
 from claude_usage_ring.settings import Settings, settings_path
 
 SAMPLE = {"five_hour": {"utilization": 14, "resets_at": "2026-12-13T17:10:00Z"},
@@ -199,6 +199,90 @@ class UsageTests(unittest.TestCase):
         self.assertLessEqual(source._next_refresh - time.monotonic(), usage.REFRESH_RETRY_S)
 
 
+def record(written, primary, secondary, **limits):
+    """One line of a Codex session file, as Codex writes it."""
+    return json.dumps({"timestamp": written, "type": "event_msg", "payload": {
+        "type": "token_count", "rate_limits": {"limit_id": "codex", "primary": primary,
+                                               "secondary": secondary, **limits}}})
+
+
+class CodexTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        patch = mock.patch.dict(os.environ, {"CODEX_HOME": tmp.name})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.later = time.time() + 7200
+
+    def session(self, name, *lines, age=0):
+        path = self.home / "sessions" / "2026" / "12" / "21" / f"rollout-{name}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        stamp = time.time() - age
+        os.utime(path, (stamp, stamp))
+        return path
+
+    def windows(self, percent=12.0, week=49.0):
+        return ({"used_percent": percent, "window_minutes": 300, "resets_at": int(self.later)},
+                {"used_percent": week, "window_minutes": 10080, "resets_at": int(self.later) + 86400})
+
+    def test_reads_the_newest_record_of_the_newest_file(self):
+        self.session("old", record("2026-12-21T01:00:00Z", *self.windows(90.0, 90.0)), age=500)
+        self.session("new", record("2026-12-21T02:00:00Z", *self.windows(5.0, 6.0)),
+                     record("2026-12-21T03:00:00Z", *self.windows(12.0, 49.0)),
+                     '{"type": "event_msg", "payload": {"type": "token_count", "rate_limits": null}}')
+        source = codex.CodexSource()
+        source.poll()
+        rows, written, error = source.snapshot()
+        self.assertEqual([(label, pct) for label, pct, _ in rows], [("5h", 12.0), ("Week", 49.0)])
+        self.assertEqual(datetime.fromtimestamp(written, timezone.utc).hour, 3)
+        self.assertEqual(error, "")
+        self.assertAlmostEqual(rows[0][2].timestamp(), self.later, delta=1)
+
+    def test_other_limits_and_half_written_lines_are_skipped(self):
+        self.session("a", record("2026-12-21T03:00:00Z", *self.windows(12.0, 49.0)),
+                     record("2026-12-21T04:00:00Z", *self.windows(77.0, 77.0), limit_id="codex_other"),
+                     '{"timestamp": "2026-12-21T05:00:00Z", "payload": {"rate_limits": {"prim')
+        source = codex.CodexSource()
+        source.poll()
+        self.assertEqual(source.snapshot()[0][0][:2], ("5h", 12.0))
+
+    def test_older_file_is_used_when_the_newest_has_no_record(self):
+        self.session("old", record("2026-12-21T01:00:00Z", *self.windows()), age=500)
+        self.session("new", '{"type": "session_meta"}')
+        source = codex.CodexSource()
+        source.poll()
+        self.assertEqual(source.snapshot()[0][0][:2], ("5h", 12.0))
+
+    def test_window_that_has_reset_reads_zero(self):
+        gone = {"used_percent": 80.0, "window_minutes": 300, "resets_at": int(time.time()) - 60}
+        self.session("a", record("2026-12-21T01:00:00Z", gone, self.windows()[1]))
+        source = codex.CodexSource()
+        source.poll()
+        rows = source.snapshot()[0]
+        self.assertEqual((rows[0], rows[1][:2]), (("5h", 0.0, None), ("Week", 49.0)))
+
+    def test_no_usage_keeps_the_error_and_a_later_failure_keeps_the_numbers(self):
+        source = codex.CodexSource()
+        source.poll()
+        self.assertEqual((source.snapshot()[0], source.snapshot()[2]), ([], "no Codex usage yet"))
+        self.session("a", record("2026-12-21T01:00:00Z", *self.windows()))
+        source.poll()
+        with mock.patch.object(codex, "latest", side_effect=PermissionError):
+            source.poll()
+        rows, _, error = source.snapshot()
+        self.assertEqual((len(rows), error), (2, "PermissionError"))
+
+    def test_availability_and_labels(self):
+        self.assertTrue(codex.CodexSource.available())
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home / "missing")}):
+            self.assertFalse(codex.CodexSource.available())
+        self.assertEqual([codex.window_label(m) for m in (300, 10080, 60, 2880, 0, None, True)],
+                         ["5h", "Week", "1h", "2d", None, None, None])
+
+
 class SettingsTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -209,7 +293,8 @@ class SettingsTests(unittest.TestCase):
 
     def test_round_trip(self):
         self.assertEqual(Settings.load(), Settings())
-        wanted = Settings(background="black", draggable=True, x=-300, y=40)
+        wanted = Settings(background="black", draggable=True, show_claude=False, show_codex=False,
+                          x=-300, y=40)
         wanted.save()
         self.assertEqual(Settings.load(), wanted)
 

@@ -11,6 +11,7 @@ def main() -> int:
     from PySide6.QtWidgets import QApplication
 
     from . import win
+    from .codex import CodexSource
     from .settings import Settings
     from .usage import UsageSource
     from .widget import UsageRing
@@ -21,7 +22,9 @@ def main() -> int:
     app.setQuitOnLastWindowClosed(False)  # the widget hides itself behind fullscreen apps
     source = UsageSource()
     source.start()
-    widget = UsageRing(source, Settings.load())
+    codex = CodexSource()
+    codex.start()
+    widget = UsageRing(source, Settings.load(), codex)
     code = app.exec()
     del widget
     return code

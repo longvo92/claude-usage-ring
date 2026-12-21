@@ -37,6 +37,21 @@ class FakeSource:
         pass
 
 
+class FakeCodex:
+    def __init__(self):
+        now = datetime.now().astimezone()
+        self.value = ([("5h", 12.0, now + timedelta(hours=3)), ("Week", 49.0, now + timedelta(days=4))],
+                      time.time(), "")
+        self.installed = True
+        self.poke = mock.Mock()
+
+    def available(self):
+        return self.installed
+
+    def snapshot(self):
+        return self.value
+
+
 class WidgetTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -48,8 +63,8 @@ class WidgetTests(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def widget(self, settings=None):
-        widget = UsageRing(FakeSource(), settings or Settings())
+    def widget(self, settings=None, codex=None):
+        widget = UsageRing(FakeSource(), settings or Settings(), codex)
         self.addCleanup(widget.deleteLater)
         self.addCleanup(widget.timer.stop)
         return widget
@@ -136,6 +151,62 @@ class WidgetTests(unittest.TestCase):
         widget.tick()
         self.assertEqual(widget.cells()[0][3], "sign in to Claude Code")
         self.assertIn("sign in", widget.toolTip())
+
+    def test_both_rings_show_and_each_hides_on_its_own(self):
+        widget = self.widget(codex=FakeCodex())
+        self.assertEqual([c.key for c in widget.cells()],
+                         ["claude:5h", "claude:Week", "codex:5h", "codex:Week"])
+        self.assertTrue(widget.cells()[0].note.startswith("Claude 5h"))
+        self.assertTrue(widget.cells()[2].note.startswith("Codex 5h"))
+        both = widget.width()
+        self.assertIn("Codex", widget.tooltip())
+
+        widget.sync_show_actions()
+        widget.codex_action.trigger()  # untick
+        self.assertEqual({c.group for c in widget.cells()}, {"Claude"})
+        self.assertEqual(widget.cells()[0].note.split(" · ")[0], "5h")  # no tag when alone
+        self.assertLess(widget.width(), both)
+        self.assertNotIn("Codex", widget.tooltip())
+        self.assertFalse(Settings.load().show_codex)
+
+        widget.sync_show_actions()
+        self.assertFalse(widget.claude_action.isEnabled())  # the last one cannot be unticked
+        widget.codex_action.trigger()  # tick again
+        self.assertEqual({c.group for c in widget.cells()}, {"Claude", "Codex"})
+
+    def test_last_ring_group_cannot_be_unticked_and_missing_codex_is_hidden(self):
+        codex = FakeCodex()
+        widget = self.widget(Settings(show_claude=False), codex)
+        self.assertEqual({c.group for c in widget.cells()}, {"Codex"})
+        self.assertEqual(widget.cells()[0].note.split(" · ")[0], "5h")
+        widget.contextMenuEvent(mock.Mock(globalX=lambda: 0))
+        widget.menu.hide()
+        self.assertFalse(widget.codex_action.isEnabled())
+        self.assertTrue(widget.claude_action.isEnabled())
+
+        codex.installed = False  # Codex removed: Claude comes back instead of an empty strip
+        widget.tick()
+        self.assertEqual({c.group for c in widget.cells()}, {"Claude"})
+
+    def test_sign_in_button_is_only_the_claude_cell(self):
+        widget = self.widget(codex=FakeCodex())
+        widget.src.login_state = (True, None)
+        widget.tick()
+        self.assertEqual([c.group for c in widget.cells()], ["Claude", "Codex", "Codex"])
+        cell, x, width = widget.layout(widget.cells())[0][0]
+        self.assertTrue(widget.sign_in_hit(QPoint(x + 3, 10)))
+        self.assertTrue(widget.sign_in_hit(QPoint(2, 10)))
+        self.assertFalse(widget.sign_in_hit(QPoint(widget.width() - 20, 10)))
+        with mock.patch.object(widget_module, "open_login") as open_login:
+            self.drag(widget, QPoint(0, 0))  # press at (5, 5): on the button
+            open_login.assert_called_once()
+
+    def test_refresh_pokes_both_sources(self):
+        widget = self.widget(codex=FakeCodex())
+        widget.src.poke = mock.Mock()
+        widget.refresh()
+        widget.src.poke.assert_called_once()
+        widget.codex.poke.assert_called_once()
 
 
 if __name__ == "__main__":

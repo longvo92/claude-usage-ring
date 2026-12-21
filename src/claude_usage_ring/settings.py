@@ -1,4 +1,4 @@
-"""User settings: background, position and whether the widget can be dragged."""
+"""User settings: which usage rings to show, background, position and whether the widget can be dragged."""
 from __future__ import annotations
 
 import json
@@ -18,6 +18,8 @@ def settings_path() -> Path:
 class Settings:
     background: str = TRANSPARENT
     draggable: bool = False
+    show_claude: bool = True
+    show_codex: bool = True  # still hidden while Codex is not installed
     x: int | None = None    # None for both: docked at the left end of the taskbar
     y: int | None = None
 
@@ -32,7 +34,9 @@ class Settings:
             background = data.get("background")
             if background not in BACKGROUNDS:
                 background = TRANSPARENT
-            return cls(background=background, draggable=data.get("draggable") is True, x=x, y=y)
+            return cls(background=background, draggable=data.get("draggable") is True,
+                       show_claude=data.get("show_claude") is not False,
+                       show_codex=data.get("show_codex") is not False, x=x, y=y)
         except (OSError, ValueError, AttributeError):
             return cls()
 

@@ -1,12 +1,13 @@
-"""The widget: two rings with percentages and reset times."""
+"""The widget: rings with percentages and reset times, for Claude and Codex."""
 from __future__ import annotations
 
 import math
 import time
 from datetime import datetime
+from typing import NamedTuple
 
 from PySide6.QtCore import QEasingCurve, QPoint, QRect, QRectF, Qt, QTimer, QVariantAnimation
-from PySide6.QtGui import QActionGroup, QColor, QFont, QFontMetricsF, QPainter, QPen
+from PySide6.QtGui import QActionGroup, QColor, QCursor, QFont, QFontMetricsF, QPainter, QPen
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QWidget
 
 from . import win
@@ -19,11 +20,23 @@ TICK_MS = 1000
 LEFT_OFFSET = 8
 HEIGHT, PAD_X, RADIUS = 36, 8, 6
 RING, STROKE = 14, 2  # same size as the usage ring in Claude Code
-TEXT_GAP, CELL_GAP = 7, 14
+TEXT_GAP, CELL_GAP, GROUP_GAP = 7, 14, 22
 VALUE_PX, NOTE_PX, LINE_H = 11, 10, 14
 DOT = 5               # "login ends soon" mark
 
 GREEN, YELLOW, RED = "#6fcf97", "#f2b94b", "#f2766b"
+
+
+CLAUDE, CODEX = "Claude", "Codex"
+
+
+class Cell(NamedTuple):
+    key: str            # unique per ring; also keys the animation
+    pct: float | None
+    value: str
+    note: str
+    stale: bool
+    group: str          # CLAUDE or CODEX
 
 
 def fmt_reset(when: datetime | None) -> str:
@@ -41,13 +54,14 @@ def fmt_reset(when: datetime | None) -> str:
 class UsageRing(QWidget):
     """Frameless strip, transparent or black, docked on the taskbar or dragged anywhere."""
 
-    def __init__(self, src, settings: Settings) -> None:
+    def __init__(self, src, settings: Settings, codex=None) -> None:
         super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
                          | Qt.NoDropShadowWindowHint | Qt.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WA_AlwaysShowToolTips)
         self.src = src
+        self.codex = codex
         self.settings = settings
         self.light = win.light_taskbar()
         self.grab: QPoint | None = None      # cursor offset inside the widget while pressed
@@ -72,8 +86,14 @@ class UsageRing(QWidget):
 
         self.menu = QMenu()
         self.login_action = self.menu.addAction("Sign in to Claude…", self.sign_in)
-        self.menu.addAction("Refresh now", self.src.poke)
+        self.menu.addAction("Refresh now", self.refresh)
         self.menu.addSeparator()
+        shown = self.menu.addMenu("Show")
+        self.claude_action = shown.addAction(CLAUDE)
+        self.codex_action = shown.addAction(CODEX)
+        for action, name in ((self.claude_action, CLAUDE), (self.codex_action, CODEX)):
+            action.setCheckable(True)
+            action.triggered.connect(lambda checked, name=name: self.set_shown(name, checked))
         backgrounds = self.menu.addMenu("Background")
         self.background_group = QActionGroup(self)  # exclusive
         for name in BACKGROUNDS:
@@ -92,6 +112,7 @@ class UsageRing(QWidget):
         self.startup_action.triggered.connect(self.set_autostart)
         self.menu.addSeparator()
         self.menu.addAction("Exit", QApplication.quit)
+        self.setMouseTracking(True)
         self.set_cursor()
 
         self.timer = QTimer(self, interval=TICK_MS)
@@ -109,43 +130,89 @@ class UsageRing(QWidget):
 
     # --- data -> view -------------------------------------------------------------
 
-    def cells(self) -> list[tuple[str, float | None, str, str]]:
-        """(label, percent or None, value text, note text) for each gauge."""
-        rows, _, error = self.src.snapshot()
-        if self.src.login()[0]:
-            return [("", None, "Sign in to Claude", error)]
+    def providers(self) -> list[str]:
+        """What is on the strip: what the user left ticked, minus Codex when it is not installed."""
+        names = []
+        if self.settings.show_claude:
+            names.append(CLAUDE)
+        if self.codex is not None and self.settings.show_codex and self.codex.available():
+            names.append(CODEX)
+        return names or [CLAUDE]  # never an empty strip
+
+    def cells(self) -> list[Cell]:
+        names = self.providers()
+        tag = len(names) > 1
+        cells: list[Cell] = []
+        if CLAUDE in names:
+            cells += self._cells(CLAUDE, self.src, tag, self.claude_login_needed(), self.claude_stale())
+        if CODEX in names:
+            cells += self._cells(CODEX, self.codex, tag, False, bool(self.codex.snapshot()[2]))
+        return cells
+
+    @staticmethod
+    def _cells(group: str, src, tag: bool, sign_in: bool, stale: bool) -> list[Cell]:
+        rows, _, error = src.snapshot()
+        key = group.lower()
+        if sign_in:
+            return [Cell(key, None, f"Sign in to {group}", error, False, group)]
         if not rows:
-            return [("", None, "Claude usage", error)]
-        return [(label, pct, f"{pct:.0f}%", " · ".join(filter(None, (label, fmt_reset(reset)))))
+            return [Cell(key, None, f"{group} usage", error, stale, group)]
+        return [Cell(f"{key}:{label}", pct, f"{pct:.0f}%",
+                     " · ".join(filter(None, (f"{group} {label}" if tag else label, fmt_reset(reset)))),
+                     stale, group)
                 for label, pct, reset in rows]
+
+    def claude_login_needed(self) -> bool:
+        return CLAUDE in self.providers() and self.src.login()[0]
 
     def login_days_left(self) -> int | None:
         """Whole days until the login ends, when that is soon enough to warn about."""
         needed, end = self.src.login()
-        if needed or end is None:
+        if CLAUDE not in self.providers() or needed or end is None:
             return None
         days = int((end.timestamp() - time.time()) // 86400)
         return max(days, 0) if days < LOGIN_WARN_DAYS else None
 
-    def stale(self) -> bool:
+    def claude_stale(self) -> bool:
         if self.src.login()[0]:
             return False  # "Sign in" is a button, not old data
         _, fetched_at, error = self.src.snapshot()
         return bool(error) or time.time() - fetched_at > STALE_S
 
     def tooltip(self) -> str:
+        names = self.providers()
+        sections = []
+        if CLAUDE in names:
+            sections.append(self._claude_tooltip(len(names) > 1))
+        if CODEX in names:
+            sections.append(self._codex_tooltip(len(names) > 1))
+        return "\n\n".join(sections)
+
+    def _claude_tooltip(self, title: bool) -> str:
         rows, fetched_at, error = self.src.snapshot()
         needed, end = self.src.login()
         if needed:
             return "Your Claude login has ended or is missing.\nClick to run: claude auth login"
-        lines = [f"{label}: {pct:.1f}%" + (f", resets {reset:%a %H:%M}" if reset else "")
-                 for label, pct, reset in rows]
+        lines = ["Claude"] if title else []
+        lines += [f"{label}: {pct:.1f}%" + (f", resets {reset:%a %H:%M}" if reset else "")
+                  for label, pct, reset in rows]
         if fetched_at:
             lines.append(f"Updated {datetime.fromtimestamp(fetched_at):%H:%M}")
         if error:
             lines.append(f"Status: {error}")
         if self.login_days_left() is not None:
             lines.append(f"Your Claude login ends by {end:%a %d %b}. Right-click to sign in again.")
+        return "\n".join(lines)
+
+    def _codex_tooltip(self, title: bool) -> str:
+        rows, written_at, error = self.codex.snapshot()
+        lines = ["Codex"] if title else []
+        lines += [f"{label}: {pct:.1f}%" + (f", resets {reset:%a %H:%M}" if reset else "")
+                  for label, pct, reset in rows]
+        if written_at:
+            lines.append(f"Last Codex activity {datetime.fromtimestamp(written_at):%a %H:%M}")
+        if error:
+            lines.append(f"Status: {error}")
         return "\n".join(lines)
 
     def cell_width(self, value: str, note: str) -> int:
@@ -163,10 +230,10 @@ class UsageRing(QWidget):
             self.grab, self.dragging = None, False  # a hidden window gets no release event
             self.hide()
             return
-        cells, stale, light = self.cells(), self.stale(), win.light_taskbar()
-        target = {label: pct for label, pct, _, _ in cells if pct is not None}
+        cells, light = self.cells(), win.light_taskbar()
+        target = {cell.key: cell.pct for cell in cells if cell.pct is not None}
         if target != self.target:
-            self.start = {label: self.shown.get(label, 0.0) for label in target}
+            self.start = {key: self.shown.get(key, 0.0) for key in target}
             self.target = target
             self.value_anim.stop()
             self.value_anim.start()
@@ -174,7 +241,7 @@ class UsageRing(QWidget):
         self.setToolTip(self.tooltip())
         self.set_cursor()
         self.place(cells)
-        state = (cells, stale, light, self.login_days_left())
+        state = (cells, light, self.login_days_left())
         if state != self.state:
             self.state = state
             self.update()
@@ -183,17 +250,39 @@ class UsageRing(QWidget):
         # The taskbar takes the top of the z-order when clicked.
         win.keep_on_top(int(self.winId()))
 
-    def place(self, cells) -> None:
+    def layout(self, cells: list[Cell]) -> tuple[list[tuple[Cell, int, int]], int]:
+        """Each cell with its left edge and width, and the width of the whole strip."""
+        out, x = [], PAD_X
+        for i, cell in enumerate(cells):
+            if i:
+                x += GROUP_GAP if cell.group != cells[i - 1].group else CELL_GAP
+            width = self.cell_width(cell.value, cell.note)
+            out.append((cell, x, width))
+            x += width
+        return out, x + PAD_X
+
+    def place(self, cells: list[Cell]) -> None:
         if self.dragging:
             return
-        width = (2 * PAD_X + CELL_GAP * (len(cells) - 1)
-                 + sum(self.cell_width(value, note) for _, _, value, note in cells))
+        width = self.layout(cells)[1]
         if self.settings.x is None or self.settings.y is None:
             rect = self.docked_rect(width)
         else:
             rect = on_screen(QRect(self.settings.x, self.settings.y, width, HEIGHT))
         if rect != self.geometry():
             self.setGeometry(rect)
+
+    def sign_in_hit(self, at: QPoint) -> bool:
+        """Is at over the Claude 'Sign in' button? Its edges run out to the strip's edges."""
+        if not self.claude_login_needed():
+            return False
+        cells = self.layout(self.cells())[0]
+        for i, (cell, x, width) in enumerate(cells):
+            if cell.group == CLAUDE:
+                left = 0 if i == 0 else x - GROUP_GAP // 2
+                right = self.width() if i == len(cells) - 1 else x + width + GROUP_GAP // 2
+                return left <= at.x() < right and 0 <= at.y() < self.height()
+        return False
 
     @staticmethod
     def docked_rect(width: int) -> QRect:
@@ -207,8 +296,8 @@ class UsageRing(QWidget):
     # --- animation ------------------------------------------------------------------
 
     def _on_value_step(self, t: float) -> None:
-        self.shown = {label: self.start.get(label, 0.0) + (end - self.start.get(label, 0.0)) * t
-                      for label, end in self.target.items()}
+        self.shown = {key: self.start.get(key, 0.0) + (end - self.start.get(key, 0.0)) * t
+                      for key, end in self.target.items()}
         self.update()
 
     def _on_hover_step(self, value: float) -> None:
@@ -241,14 +330,10 @@ class UsageRing(QWidget):
             p.setBrush(glow)
             p.drawRoundedRect(QRectF(self.rect()), RADIUS, RADIUS)
 
-        stale = self.stale()
-        x = float(PAD_X)
-        for label, pct, value, note in self.cells():
+        for cell, x, width in self.layout(self.cells())[0]:
             ring = QRectF(x, (self.height() - RING) / 2, RING, RING)
-            self._paint_ring(p, ring, ink, pct, self.shown.get(label, 0.0), stale)
-            width = self.cell_width(value, note)
-            self._paint_text(p, ring.right() + TEXT_GAP, x + width, ink, value, note, stale)
-            x += width + CELL_GAP
+            self._paint_ring(p, ring, ink, cell.pct, self.shown.get(cell.key, 0.0), cell.stale)
+            self._paint_text(p, ring.right() + TEXT_GAP, x + width, ink, cell.value, cell.note, cell.stale)
         if self.login_days_left() is not None:
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(YELLOW))
@@ -296,6 +381,7 @@ class UsageRing(QWidget):
             self.grab = self.press_at - self.pos()
 
     def mouseMoveEvent(self, event) -> None:
+        self.set_cursor()
         if self.grab is None or not self.settings.draggable:
             return
         at = event.globalPosition().toPoint()
@@ -315,7 +401,7 @@ class UsageRing(QWidget):
             self.settings.x, self.settings.y = spot.x(), spot.y()
             self.save_settings()
             self.tick()
-        elif self.src.login()[0] and self.rect().contains(event.position().toPoint()):
+        elif self.sign_in_hit(event.position().toPoint()):
             self.sign_in()
 
     def contextMenuEvent(self, event) -> None:
@@ -323,6 +409,7 @@ class UsageRing(QWidget):
         self.login_action.setText("Sign in to Claude…" if days is None else
                                   f"Sign in again (login ends in {days} d)…" if days else
                                   "Sign in again (login ends today)…")
+        self.sync_show_actions()
         self.dock_action.setEnabled(self.settings.x is not None)
         self.startup_action.setChecked(win.autostart_enabled())
         height = self.menu.sizeHint().height()
@@ -335,11 +422,33 @@ class UsageRing(QWidget):
 
     # --- menu actions ---------------------------------------------------------------
 
+    def sync_show_actions(self) -> None:
+        names = self.providers()
+        self.claude_action.setChecked(CLAUDE in names)
+        self.claude_action.setEnabled(names != [CLAUDE])  # one ring group always stays
+        available = self.codex is not None and self.codex.available()
+        self.codex_action.setChecked(CODEX in names)
+        self.codex_action.setEnabled(available and names != [CODEX])
+        self.codex_action.setText(CODEX if available else "Codex (not found)")
+
     def set_cursor(self) -> None:
-        shape = (Qt.PointingHandCursor if self.src.login()[0] else
+        shape = (Qt.PointingHandCursor if self.sign_in_hit(self.mapFromGlobal(QCursor.pos())) else
                  Qt.SizeAllCursor if self.settings.draggable else Qt.ArrowCursor)
         if self.cursor().shape() != shape:
             self.setCursor(shape)
+
+    def refresh(self) -> None:
+        self.src.poke()
+        if self.codex is not None:
+            self.codex.poke()
+
+    def set_shown(self, name: str, enabled: bool) -> None:
+        if name == CLAUDE:
+            self.settings.show_claude = enabled
+        else:
+            self.settings.show_codex = enabled
+        self.save_settings()
+        self.tick()
 
     def sign_in(self) -> None:
         if self.login_process is not None and self.login_process.poll() is None:
