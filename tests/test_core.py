@@ -241,6 +241,18 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(error, "")
         self.assertAlmostEqual(rows[0][2].timestamp(), self.later, delta=1)
 
+    def test_newest_record_wins_over_the_newest_file(self):
+        # A session left open keeps touching its file, so the file with the newer record is older.
+        self.session("busy", record("2026-12-21T05:00:00Z", *self.windows(12.0, 49.0)))
+        self.session("quiet", record("2026-12-21T13:00:00Z", *self.windows(84.0, 65.0)), age=3600)
+        source = codex.CodexSource()
+        source.poll()
+        self.assertEqual([r[:2] for r in source.snapshot()[0]], [("5h", 84.0), ("Week", 65.0)])
+        self.session("quiet", record("2026-12-21T13:00:00Z", *self.windows(84.0, 65.0)),
+                     record("2026-12-21T14:00:00Z", *self.windows(90.0, 66.0)), age=3600)
+        source.poll()  # the cache must notice a changed file
+        self.assertEqual(source.snapshot()[0][0][:2], ("5h", 90.0))
+
     def test_other_limits_and_half_written_lines_are_skipped(self):
         self.session("a", record("2026-12-21T03:00:00Z", *self.windows(12.0, 49.0)),
                      record("2026-12-21T04:00:00Z", *self.windows(77.0, 77.0), limit_id="codex_other"),
@@ -294,7 +306,8 @@ class SettingsTests(unittest.TestCase):
     def test_round_trip(self):
         self.assertEqual(Settings.load(), Settings())
         wanted = Settings(background="black", draggable=True, show_claude=False, show_codex=False,
-                          x=-300, y=40)
+                          claude_view="left", codex_view="left", claude_windows=["Week"],
+                          codex_windows=["5h"], x=-300, y=40)
         wanted.save()
         self.assertEqual(Settings.load(), wanted)
 
@@ -303,6 +316,18 @@ class SettingsTests(unittest.TestCase):
         for text in ("", "[]", '{"x": "1", "y": 2, "background": ["red"], "draggable": "yes"}'):
             settings_path().write_text(text)
             self.assertEqual(Settings.load(), Settings(), text)
+
+
+    def test_bad_view_and_window_choices_fall_back(self):
+        for text, view, windows in (
+                ('{"claude_view": "up", "claude_windows": []}', "used", ["5h", "Week"]),
+                ('{"claude_view": 1, "claude_windows": "5h"}', "used", ["5h", "Week"]),
+                ('{"claude_view": "left", "claude_windows": ["Week", "Day", 3]}', "left", ["Week"]),
+                ('{"claude_windows": ["Week", "5h"]}', "used", ["5h", "Week"])):
+            settings_path().parent.mkdir(parents=True, exist_ok=True)
+            settings_path().write_text(text)
+            loaded = Settings.load()
+            self.assertEqual((loaded.claude_view, loaded.claude_windows), (view, windows), text)
 
 
 class FullscreenTests(unittest.TestCase):

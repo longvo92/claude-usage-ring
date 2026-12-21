@@ -76,22 +76,34 @@ def last_record(path: Path) -> tuple[list[Row], float] | None:
     return None
 
 
-def latest(home: Path) -> tuple[list[Row], float] | None:
+def latest(home: Path, cache: dict | None = None) -> tuple[list[Row], float] | None:
+    """The record with the newest timestamp among the most recently touched session files.
+
+    A file's modification time is not the time of its last usage record: a session left open keeps
+    writing other events, so an older file can hold the newer usage numbers."""
     files = []
     for path in (home / "sessions").glob("*/*/*/rollout-*.jsonl"):
         try:
-            files.append((path.stat().st_mtime_ns, path))
+            stat = path.stat()
         except OSError:
             continue  # removed while we look
+        files.append((stat.st_mtime_ns, stat.st_size, path))
     files.sort(reverse=True)
-    for _, path in files[:SCAN_FILES]:
-        try:
-            found = last_record(path)
-        except OSError:
-            continue
-        if found:
-            return found
-    return None
+    best = None
+    for mtime, size, path in files[:SCAN_FILES]:
+        found = None
+        if cache is not None and cache.get(path, (None,))[0] == (mtime, size):
+            found = cache[path][1]
+        else:
+            try:
+                found = last_record(path)
+            except OSError:
+                continue
+            if cache is not None:
+                cache[path] = ((mtime, size), found)
+        if found and (best is None or found[1] > best[1]):
+            best = found
+    return best
 
 
 class CodexSource:
@@ -103,6 +115,7 @@ class CodexSource:
         self._written_at = 0.0
         self._error = "loading…"
         self._wake = threading.Event()
+        self._cache: dict = {}  # session file -> (its mtime and size, its newest record)
 
     @staticmethod
     def available() -> bool:
@@ -124,7 +137,7 @@ class CodexSource:
 
     def poll(self) -> None:
         try:
-            found = latest(codex_home())
+            found = latest(codex_home(), self._cache)
         except Exception as e:  # the polling thread must survive anything
             with self._lock:
                 self._error = type(e).__name__

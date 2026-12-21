@@ -208,6 +208,43 @@ class WidgetTests(unittest.TestCase):
         widget.src.poke.assert_called_once()
         widget.codex.poke.assert_called_once()
 
+    def test_left_view_per_provider_keeps_the_colour_of_what_is_used(self):
+        widget = self.widget(Settings(claude_view="left"), FakeCodex())
+        claude, _, codex, _ = widget.cells()
+        self.assertEqual((claude.pct, claude.value, claude.level), (86.0, "86% left", 14.0))
+        self.assertEqual((codex.pct, codex.value, codex.level), (12.0, "12%", 12.0))  # Codex still shows used
+        week = widget.cells()[1]
+        self.assertEqual((week.pct, week.level), (17.0, 83.0))  # 83% used is yellow, though the ring is short
+        self.assertEqual(widget_module.level_color(week.level).name(), widget_module.YELLOW.lower())
+        self.assertIn("83.0% used, 17.0% left", widget.tooltip())
+
+        widget.sync_show_actions()
+        widget.options["Codex"]["views"]["left"].trigger()
+        self.assertEqual(Settings.load().codex_view, "left")
+        self.assertEqual(widget.cells()[2].value, "88% left")
+        widget.options["Claude"]["views"]["used"].trigger()
+        self.assertEqual(widget.cells()[0].value, "14%")
+
+    def test_a_limit_can_be_hidden_but_one_always_stays(self):
+        widget = self.widget(codex=FakeCodex())
+        widget.sync_show_actions()
+        widget.options["Claude"]["windows"]["5h"].trigger()  # untick
+        self.assertEqual([c.key for c in widget.cells()], ["claude:Week", "codex:5h", "codex:Week"])
+        self.assertEqual(Settings.load().claude_windows, ["Week"])
+        widget.sync_show_actions()
+        self.assertFalse(widget.options["Claude"]["windows"]["Week"].isEnabled())
+        self.assertTrue(widget.options["Codex"]["windows"]["Week"].isEnabled())
+        widget.set_window("Claude", "Week", False)  # even if asked, the last one stays
+        self.assertEqual(Settings.load().claude_windows, ["Week"])
+        widget.options["Claude"]["windows"]["5h"].trigger()  # tick again
+        self.assertEqual(Settings.load().claude_windows, ["5h", "Week"])
+
+    def test_a_chosen_window_that_does_not_exist_shows_what_there_is(self):
+        codex = FakeCodex()
+        codex.value = ([("Week", 49.0, None)], time.time(), "")
+        widget = self.widget(Settings(codex_windows=["5h"]), codex)
+        self.assertEqual([c.key for c in widget.cells()][2:], ["codex:Week"])
+
 
 if __name__ == "__main__":
     unittest.main()

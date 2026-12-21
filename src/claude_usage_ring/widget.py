@@ -11,7 +11,7 @@ from PySide6.QtGui import QActionGroup, QColor, QCursor, QFont, QFontMetricsF, Q
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QWidget
 
 from . import win
-from .settings import BACKGROUNDS, BLACK, Settings
+from .settings import BACKGROUNDS, BLACK, LEFT, USED, WINDOWS, Settings
 from .usage import LOGIN_WARN_DAYS, STALE_S, open_login
 
 TICK_MS = 1000
@@ -37,6 +37,12 @@ class Cell(NamedTuple):
     note: str
     stale: bool
     group: str          # CLAUDE or CODEX
+    level: float | None = None  # how much is used: sets the colour, whatever the ring shows
+
+
+def usage_line(label: str, used: float, reset: datetime | None) -> str:
+    left = 100 - min(max(used, 0.0), 100.0)
+    return f"{label}: {used:.1f}% used, {left:.1f}% left" + (f", resets {reset:%a %H:%M}" if reset else "")
 
 
 def fmt_reset(when: datetime | None) -> str:
@@ -88,12 +94,9 @@ class UsageRing(QWidget):
         self.login_action = self.menu.addAction("Sign in to Claude…", self.sign_in)
         self.menu.addAction("Refresh now", self.refresh)
         self.menu.addSeparator()
-        shown = self.menu.addMenu("Show")
-        self.claude_action = shown.addAction(CLAUDE)
-        self.codex_action = shown.addAction(CODEX)
-        for action, name in ((self.claude_action, CLAUDE), (self.codex_action, CODEX)):
-            action.setCheckable(True)
-            action.triggered.connect(lambda checked, name=name: self.set_shown(name, checked))
+        self.options = {name: self._provider_menu(name) for name in (CLAUDE, CODEX)}
+        self.claude_action, self.codex_action = (self.options[name]["show"] for name in (CLAUDE, CODEX))
+        self.menu.addSeparator()
         backgrounds = self.menu.addMenu("Background")
         self.background_group = QActionGroup(self)  # exclusive
         for name in BACKGROUNDS:
@@ -149,18 +152,25 @@ class UsageRing(QWidget):
             cells += self._cells(CODEX, self.codex, tag, False, bool(self.codex.snapshot()[2]))
         return cells
 
-    @staticmethod
-    def _cells(group: str, src, tag: bool, sign_in: bool, stale: bool) -> list[Cell]:
+    def _cells(self, group: str, src, tag: bool, sign_in: bool, stale: bool) -> list[Cell]:
         rows, _, error = src.snapshot()
         key = group.lower()
         if sign_in:
             return [Cell(key, None, f"Sign in to {group}", error, False, group)]
+        chosen = getattr(self.settings, f"{key}_windows")
+        # A limit the user cannot switch off (e.g. a 1-hour one) always shows; so does everything
+        # when none of the chosen ones exists.
+        rows = [row for row in rows if row[0] in chosen or row[0] not in WINDOWS] or rows
         if not rows:
             return [Cell(key, None, f"{group} usage", error, stale, group)]
-        return [Cell(f"{key}:{label}", pct, f"{pct:.0f}%",
-                     " · ".join(filter(None, (f"{group} {label}" if tag else label, fmt_reset(reset)))),
-                     stale, group)
-                for label, pct, reset in rows]
+        left = getattr(self.settings, f"{key}_view") == LEFT
+        cells = []
+        for label, used, reset in rows:
+            shown = 100 - min(max(used, 0.0), 100.0) if left else used
+            note = " · ".join(filter(None, (f"{group} {label}" if tag else label, fmt_reset(reset))))
+            cells.append(Cell(f"{key}:{label}", shown, f"{shown:.0f}% left" if left else f"{shown:.0f}%",
+                              note, stale, group, used))
+        return cells
 
     def claude_login_needed(self) -> bool:
         return CLAUDE in self.providers() and self.src.login()[0]
@@ -194,7 +204,7 @@ class UsageRing(QWidget):
         if needed:
             return "Your Claude login has ended or is missing.\nClick to run: claude auth login"
         lines = ["Claude"] if title else []
-        lines += [f"{label}: {pct:.1f}%" + (f", resets {reset:%a %H:%M}" if reset else "")
+        lines += [usage_line(label, pct, reset)
                   for label, pct, reset in rows]
         if fetched_at:
             lines.append(f"Updated {datetime.fromtimestamp(fetched_at):%H:%M}")
@@ -207,7 +217,7 @@ class UsageRing(QWidget):
     def _codex_tooltip(self, title: bool) -> str:
         rows, written_at, error = self.codex.snapshot()
         lines = ["Codex"] if title else []
-        lines += [f"{label}: {pct:.1f}%" + (f", resets {reset:%a %H:%M}" if reset else "")
+        lines += [usage_line(label, pct, reset)
                   for label, pct, reset in rows]
         if written_at:
             lines.append(f"Last Codex activity {datetime.fromtimestamp(written_at):%a %H:%M}")
@@ -332,7 +342,7 @@ class UsageRing(QWidget):
 
         for cell, x, width in self.layout(self.cells())[0]:
             ring = QRectF(x, (self.height() - RING) / 2, RING, RING)
-            self._paint_ring(p, ring, ink, cell.pct, self.shown.get(cell.key, 0.0), cell.stale)
+            self._paint_ring(p, ring, ink, cell.level, self.shown.get(cell.key, 0.0), cell.stale)
             self._paint_text(p, ring.right() + TEXT_GAP, x + width, ink, cell.value, cell.note, cell.stale)
         if self.login_days_left() is not None:
             p.setPen(Qt.NoPen)
@@ -340,7 +350,7 @@ class UsageRing(QWidget):
             p.drawEllipse(QRectF(self.width() - DOT - 2, 3, DOT, DOT))
 
     @staticmethod
-    def _paint_ring(p: QPainter, ring: QRectF, ink: QColor, pct: float | None,
+    def _paint_ring(p: QPainter, ring: QRectF, ink: QColor, level: float | None,
                     shown: float, stale: bool) -> None:
         arc = ring.adjusted(STROKE / 2, STROKE / 2, -STROKE / 2, -STROKE / 2)
         track = QColor(ink)
@@ -348,9 +358,9 @@ class UsageRing(QWidget):
         p.setBrush(Qt.NoBrush)
         p.setPen(QPen(track, STROKE))
         p.drawEllipse(arc)
-        if pct is None or shown <= 0:
+        if level is None or shown <= 0:
             return
-        color = QColor(ink) if stale else level_color(pct)
+        color = QColor(ink) if stale else level_color(level)
         if stale:
             color.setAlphaF(0.4)
         p.setPen(QPen(color, STROKE, Qt.SolidLine, Qt.RoundCap))
@@ -422,14 +432,45 @@ class UsageRing(QWidget):
 
     # --- menu actions ---------------------------------------------------------------
 
+    def _provider_menu(self, name: str) -> dict:
+        """Submenu of one provider: show it, used or left, which limits."""
+        menu = self.menu.addMenu(name)
+        parts: dict = {"show": menu.addAction("Show")}
+        menu.addSeparator()
+        parts["views"], parts["windows"] = {}, {}
+        group = QActionGroup(self)  # exclusive
+        for view, text in ((USED, "Used"), (LEFT, "Left")):
+            action = parts["views"][view] = menu.addAction(text)
+            action.setCheckable(True)
+            action.triggered.connect(lambda _checked, view=view: self.set_view(name, view))
+            group.addAction(action)
+        menu.addSeparator()
+        for window in WINDOWS:
+            action = parts["windows"][window] = menu.addAction(window)
+            action.setCheckable(True)
+            action.triggered.connect(lambda checked, window=window: self.set_window(name, window, checked))
+        parts["show"].setCheckable(True)
+        parts["show"].triggered.connect(lambda checked: self.set_shown(name, checked))
+        return parts
+
     def sync_show_actions(self) -> None:
         names = self.providers()
-        self.claude_action.setChecked(CLAUDE in names)
-        self.claude_action.setEnabled(names != [CLAUDE])  # one ring group always stays
         available = self.codex is not None and self.codex.available()
-        self.codex_action.setChecked(CODEX in names)
-        self.codex_action.setEnabled(available and names != [CODEX])
-        self.codex_action.setText(CODEX if available else "Codex (not found)")
+        for name in (CLAUDE, CODEX):
+            parts, key = self.options[name], name.lower()
+            show = parts["show"]
+            show.setChecked(name in names)
+            if name == CLAUDE:
+                show.setEnabled(names != [CLAUDE])  # one ring group always stays
+            else:
+                show.setEnabled(available and names != [CODEX])
+                show.setText("Show" if available else "Not found")
+            for view, action in parts["views"].items():
+                action.setChecked(getattr(self.settings, f"{key}_view") == view)
+            chosen = getattr(self.settings, f"{key}_windows")
+            for window, action in parts["windows"].items():
+                action.setChecked(window in chosen)
+                action.setEnabled(not (window in chosen and len(chosen) == 1))  # one limit always stays
 
     def set_cursor(self) -> None:
         shape = (Qt.PointingHandCursor if self.sign_in_hit(self.mapFromGlobal(QCursor.pos())) else
@@ -441,6 +482,19 @@ class UsageRing(QWidget):
         self.src.poke()
         if self.codex is not None:
             self.codex.poke()
+
+    def set_view(self, name: str, view: str) -> None:
+        setattr(self.settings, f"{name.lower()}_view", view)
+        self.save_settings()
+        self.tick()
+
+    def set_window(self, name: str, window: str, enabled: bool) -> None:
+        attr = f"{name.lower()}_windows"
+        chosen = {*getattr(self.settings, attr)} - {window} | ({window} if enabled else set())
+        if chosen:
+            setattr(self.settings, attr, [w for w in WINDOWS if w in chosen])
+            self.save_settings()
+        self.tick()
 
     def set_shown(self, name: str, enabled: bool) -> None:
         if name == CLAUDE:
