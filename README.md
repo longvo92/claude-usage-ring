@@ -61,6 +61,7 @@ Choose **Exit** in the widget's menu, then repeat the two commands under [Instal
 ## Privacy and limits
 
 - Codex numbers come from the session logs Codex writes in `~/.codex` (or `CODEX_HOME`). The widget only reads those files: no token, no network. They are as fresh as your last Codex turn, and a limit whose reset time has passed shows 0% until you use Codex again.
+- Each time it gets your Claude numbers, it saves them to `%LOCALAPPDATA%\claude-usage-ring\history.jsonl`, so other tools on your computer can show usage over time. The file holds only times, percentages and reset times. It is kept under about 10 MB, and deleting it is safe.
 - The widget reads the sign-in token Claude Code keeps on your computer and sends it only to `api.anthropic.com`. It does not store, log or share it.
 - When that token has expired, it runs one very short `claude -p` request so Claude Code renews it. That request counts against your plan and may start a new 5-hour window. It only runs while you are using the computer, or when you choose **Refresh now**.
 - For Claude, the usage address it calls is not publicly documented, so it may stop working at any time. Anthropic's [terms on credential use](https://code.claude.com/docs/en/legal-and-compliance) do not say whether a tool like this is allowed. Decide for yourself whether to use it.

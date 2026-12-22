@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from claude_usage_ring import codex, usage, win
+from claude_usage_ring.history import HEARTBEAT_S, History, history_path
 from claude_usage_ring.settings import Settings, settings_path
 
 SAMPLE = {"five_hour": {"utilization": 14, "resets_at": "2026-12-13T17:10:00Z"},
@@ -197,6 +198,72 @@ class UsageTests(unittest.TestCase):
         source = usage.UsageSource()
         self.refreshes(source, ok=False)
         self.assertLessEqual(source._next_refresh - time.monotonic(), usage.REFRESH_RETRY_S)
+
+
+class HistoryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "new folder" / "history.jsonl"
+        patch = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": tmp.name})
+        patch.start()
+        self.addCleanup(patch.stop)
+        (Path(tmp.name) / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "secret", "expiresAt": (time.time() + 3600) * 1000}}))
+
+    def lines(self, path=None):
+        return [json.loads(line) for line in (path or self.path).read_text(encoding="utf-8").splitlines()]
+
+    def test_successful_poll_is_recorded_without_the_token(self):
+        source = usage.UsageSource(History(self.path))
+        with mock.patch.object(usage, "fetch", side_effect=urllib.error.URLError("x")):
+            source.poll()
+        self.assertFalse(self.path.exists())
+        with mock.patch.object(usage, "fetch", return_value=SAMPLE):
+            source.poll()
+        (line,) = self.lines()
+        self.assertAlmostEqual(line.pop("ts"), time.time(), delta=5)
+        self.assertEqual(line, {"v": 1, "limits": {
+            "five_hour": {"used_percent": 14.0, "resets_at": 1797181800.0},
+            "seven_day": {"used_percent": 82.6, "resets_at": None}}})
+        self.assertNotIn("secret", self.path.read_text())
+
+    def test_unchanged_numbers_are_written_only_as_a_heartbeat(self):
+        history, limits = History(self.path), {"five_hour": (14.0, None)}
+        history.record(limits, 1000.0)
+        history.record(limits, 1300.0)
+        self.assertEqual(len(self.lines()), 1)
+        history.record({"five_hour": (15.0, None)}, 1600.0)
+        history.record({"five_hour": (15.0, None)}, 1600.0 + HEARTBEAT_S)
+        self.assertEqual([line["ts"] for line in self.lines()], [1000.0, 1600.0, 1600.0 + HEARTBEAT_S])
+
+    def test_full_file_is_rotated_once(self):
+        old = self.path.with_name("history.1.jsonl")
+        history = History(self.path, max_bytes=1)
+        for i in range(3):
+            history.record({"five_hour": (float(i), None)}, float(i))
+        self.assertEqual([line["ts"] for line in self.lines(old) + self.lines()], [1.0, 2.0])
+
+    def test_line_cut_by_a_crash_does_not_damage_the_next(self):
+        self.path.parent.mkdir()
+        self.path.write_text('{"v":1,"ts"', encoding="utf-8")
+        History(self.path).record({"five_hour": (1.0, None)}, 5.0)
+        self.assertEqual(json.loads(self.path.read_text().splitlines()[1])["ts"], 5.0)
+
+    def test_write_failure_is_reported_and_retried_without_losing_the_numbers(self):
+        self.path.mkdir(parents=True)  # a folder where the file should be
+        source = usage.UsageSource(History(self.path))
+        with mock.patch.object(usage, "fetch", return_value=SAMPLE):
+            source.poll()
+            rows, _, error = source.snapshot()
+            self.assertEqual((len(rows), error), (2, ""))
+            self.assertTrue(source.history_error())
+            self.path.rmdir()
+            source.poll()
+        self.assertEqual((source.history_error(), len(self.lines())), ("", 1))
+
+    def test_path_is_next_to_the_settings(self):
+        self.assertEqual(history_path(), settings_path().with_name("history.jsonl"))
 
 
 def record(written, primary, secondary, **limits):
