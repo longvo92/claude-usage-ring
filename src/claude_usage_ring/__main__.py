@@ -12,6 +12,7 @@ def main() -> int:
 
     from . import win
     from .codex import CodexSource
+    from .history import History
     from .settings import Settings
     from .usage import UsageSource
     from .widget import UsageRing
@@ -20,7 +21,7 @@ def main() -> int:
         return 0
     app = QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)  # the widget hides itself behind fullscreen apps
-    source = UsageSource()
+    source = UsageSource(History())
     source.start()
     codex = CodexSource()
     codex.start()

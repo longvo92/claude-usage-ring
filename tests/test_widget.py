@@ -26,6 +26,10 @@ class FakeSource:
                       time.time(), "")
         self.login_state = (False, None)
         self.recheck = mock.Mock()
+        self.unsaved = ""
+
+    def history_error(self):
+        return self.unsaved
 
     def login(self):
         return self.login_state
@@ -151,6 +155,12 @@ class WidgetTests(unittest.TestCase):
         widget.tick()
         self.assertEqual(widget.cells()[0][3], "sign in to Claude Code")
         self.assertIn("sign in", widget.toolTip())
+
+    def test_history_write_failure_is_in_the_tooltip(self):
+        widget = self.widget()
+        self.assertNotIn("History", widget.tooltip())
+        widget.src.unsaved = "Access is denied"
+        self.assertIn("History not saved: Access is denied", widget.tooltip())
 
     def test_both_rings_show_and_each_hides_on_its_own(self):
         widget = self.widget(codex=FakeCodex())

@@ -210,6 +210,8 @@ class UsageRing(QWidget):
             lines.append(f"Updated {datetime.fromtimestamp(fetched_at):%H:%M}")
         if error:
             lines.append(f"Status: {error}")
+        if self.src.history_error():
+            lines.append(f"History not saved: {self.src.history_error()}")
         if self.login_days_left() is not None:
             lines.append(f"Your Claude login ends by {end:%a %d %b}. Right-click to sign in again.")
         return "\n".join(lines)

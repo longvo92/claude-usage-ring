@@ -20,6 +20,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import win
+from .history import History, Limits
 
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 FETCH_EVERY_S = 300
@@ -129,6 +130,12 @@ def parse(data: dict) -> list[Row]:
     return rows
 
 
+def history_limits(rows: list[Row]) -> Limits:
+    """The parsed rows under the API's own names, not the labels the widget shows."""
+    names = {label: key for key, label in LIMITS}
+    return {names[label]: (used, reset.timestamp() if reset else None) for label, used, reset in rows}
+
+
 def describe(error: Exception) -> str:
     if isinstance(error, NotSignedIn):
         return "sign in to Claude Code"
@@ -148,7 +155,9 @@ def describe(error: Exception) -> str:
 class UsageSource:
     """Polls in a background thread; the UI only reads snapshot()."""
 
-    def __init__(self) -> None:
+    def __init__(self, history: History | None = None) -> None:
+        self._history = history
+        self._history_error = ""
         self._lock = threading.Lock()
         self._rows: list[Row] = []
         self._fetched_at = 0.0
@@ -173,6 +182,11 @@ class UsageSource:
     def snapshot(self) -> tuple[list[Row], float, str]:
         with self._lock:
             return list(self._rows), self._fetched_at, self._error
+
+    def history_error(self) -> str:
+        """Why the last usage numbers could not be written to the history file; "" if they were."""
+        with self._lock:
+            return self._history_error
 
     def login(self) -> tuple[bool, datetime | None]:
         """(the user must sign in now, when the current login ends if known)"""
@@ -210,6 +224,18 @@ class UsageSource:
             with self._lock:
                 self._login_needed = False
                 self._rows, self._fetched_at, self._error = rows, time.time(), ""
+            self._record(rows)
+
+    def _record(self, rows: list[Row]) -> None:
+        if self._history is None:
+            return
+        error = ""
+        try:
+            self._history.record(history_limits(rows), time.time())
+        except OSError as e:  # the rings keep working; the tooltip says why nothing is kept
+            error = e.strerror or type(e).__name__
+        with self._lock:
+            self._history_error = error
 
     def _loop(self) -> None:
         while True:
